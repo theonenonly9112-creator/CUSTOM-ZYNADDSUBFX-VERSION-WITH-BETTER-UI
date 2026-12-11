@@ -1,4 +1,13 @@
-name: Build Windows 32-bit
+name: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone & VST3 - no VST2)
+# Builds from zynnm-xt-juce-src.tar.bz2 (put it in the repository root). The engine patches and the JUCE UI are
+# ordinary source files inside that tarball now, so this yml stays small. Original header follows:
+# JUCE 6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
+# Keeps the exact ZYNNM XT engine features:
+#   - 4 new effects: Satana (#9), ZynComp (#10), StereoWide (#11), ZynMultiComp (#12)
+#   - Wavetables: Serum .wav wavetable loader, 8 new base waveforms + Table + Abstract pulse
+#   - .zwav harmonic saving & loading in PresetsStore
+#   - SubSynth zero-harmonic crash fix (Stage 12)
+# Replaces FLTK UI with lightweight JUCE 6.0.8 2D software-rendered UI (no OpenGL, no mruby).
 
 on:
   workflow_dispatch:
@@ -6,17 +15,23 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      CORE2_FLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
+      STATIC_LDFLAGS: "-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW32
           update: true
+          suppress-deprecation-warnings: msystem-mingw32
           install: >-
             base-devel
+            git
             curl
             tar
             bzip2
@@ -26,21 +41,22 @@ jobs:
             mingw-w64-i686-cmake
             mingw-w64-i686-ninja
             mingw-w64-i686-zlib
-            mingw-w64-i686-portaudio
             mingw-w64-i686-pkgconf
+
       - name: Build fftw
         run: |
           mkdir -p $HOME/deps && cd $HOME/deps
           curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
           tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
-          ./configure --prefix=/mingw32 --enable-shared --disable-static --with-our-malloc --disable-fortran
+          CFLAGS="${CORE2_FLAGS}" ./configure --prefix=/mingw32 --enable-static --disable-shared --enable-sse2 --with-our-malloc --disable-fortran
           make -j4 && make install
+
       - name: Build mxml
         run: |
           cd $HOME/deps
           curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
           tar xzf mxml-2.12.tar.gz && cd mxml-2.12
-          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          CFLAGS="${CORE2_FLAGS} -include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
           make libmxml.a
           cp mxml.h /mingw32/include/
           cp libmxml.a /mingw32/lib/
@@ -55,444 +71,141 @@ jobs:
           Libs: -L\${libdir} -lmxml
           Cflags: -I\${includedir}
           PCEOF
+
       - name: Build liblo
         env:
-          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+          CFLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
         run: |
           cd $HOME/deps
           curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
           tar xzf liblo-0.32.tar.gz && cd liblo-0.32
-          ./configure --prefix=/mingw32 --enable-shared --disable-static --disable-tests --disable-examples --disable-tools
-          make -j4 && make install
-      - name: Build fltk
-        run: |
-          cd $HOME/deps
-          curl -fLO https://www.fltk.org/pub/fltk/1.3.9/fltk-1.3.9-source.tar.gz
-          tar xzf fltk-1.3.9-source.tar.gz && cd fltk-1.3.9
-          ./configure --prefix=/mingw32 --disable-gl
-          make -j4 && make install
-      - name: Unpack source
-        run: |
-          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
-          cd zynaddsubfx-3.0.3
-          sed -i 's|COMMAND ${FLTK_CONFIG} --use-images --ldflags|COMMAND sh ${FLTK_CONFIG} --use-images --ldflags|' src/CMakeLists.txt
-          sed -i 's|string(STRIP ${FLTK_LDFLAGS} FLTK_LIBRARIES)|if(NOT FLTK_LDFLAGS)\n\t\t\tset(FLTK_LDFLAGS "-mwindows -lfltk_images -lfltk_png -lfltk_z -lfltk_jpeg -lfltk -lole32 -luuid -lcomctl32 -lwsock32 -lm -lgdi32 -lcomdlg32")\n\t\tendif()\n\t\tstring(STRIP "${FLTK_LDFLAGS}" FLTK_LIBRARIES)\n\t\tstring(REPLACE "-mwindows" "-mconsole" FLTK_LIBRARIES "${FLTK_LIBRARIES}")|' src/CMakeLists.txt
-          sed -n 363,375p src/CMakeLists.txt
-          sed -i 's|^fl_open_display();$|\\#ifndef _WIN32\nfl_open_display();\n\\#endif|' src/UI/MasterUI.fl
-          grep -n -B1 -A1 "fl_open_display" src/UI/MasterUI.fl
-          sed -i 's/\bindex(/strchr(/g' src/UI/Fl_Osc_Tree.H
-          grep -n "strchr(" src/UI/Fl_Osc_Tree.H
-          cat > src/crashreport.h <<'CRASHEOF'
-          #pragma once
-          #ifdef WIN32
-          #include <windows.h>
-          #include <dbghelp.h>
-          #include <stdio.h>
-          #include <string.h>
-          #include <io.h>
-
-          typedef BOOL    (WINAPI *zyn_SymInitialize_t)(HANDLE, const char *, BOOL);
-          typedef BOOL    (WINAPI *zyn_SymFromAddr_t)(HANDLE, DWORD64, DWORD64 *, SYMBOL_INFO *);
-          typedef BOOL    (WINAPI *zyn_StackWalk64_t)(DWORD, HANDLE, HANDLE, void *, void *,
-                                                      void *, void *, void *, void *);
-          typedef DWORD   (WINAPI *zyn_SymSetOptions_t)(DWORD);
-          typedef void *  (WINAPI *zyn_SymFunctionTableAccess64_t)(HANDLE, DWORD64);
-          typedef DWORD64 (WINAPI *zyn_SymGetModuleBase64_t)(HANDLE, DWORD64);
-
-          static CONTEXT       zyn_crash_ctx;
-          static unsigned long zyn_crash_base = 0;
-
-          /* runs on a fresh thread, because the crashed thread may have no stack left */
-          static DWORD WINAPI zyn_walk_thread(LPVOID param)
-          {
-              HANDLE thr = (HANDLE)param;
-              HMODULE dh = LoadLibraryA("dbghelp.dll");
-              if(!dh)
-                  return 0;
-              zyn_SymInitialize_t pSymInitialize = (zyn_SymInitialize_t)GetProcAddress(dh, "SymInitialize");
-              zyn_SymFromAddr_t pSymFromAddr = (zyn_SymFromAddr_t)GetProcAddress(dh, "SymFromAddr");
-              zyn_StackWalk64_t pStackWalk64 = (zyn_StackWalk64_t)GetProcAddress(dh, "StackWalk64");
-              zyn_SymSetOptions_t pSymSetOptions = (zyn_SymSetOptions_t)GetProcAddress(dh, "SymSetOptions");
-              zyn_SymFunctionTableAccess64_t pFuncTable =
-                  (zyn_SymFunctionTableAccess64_t)GetProcAddress(dh, "SymFunctionTableAccess64");
-              zyn_SymGetModuleBase64_t pModBase =
-                  (zyn_SymGetModuleBase64_t)GetProcAddress(dh, "SymGetModuleBase64");
-              if(!(pSymInitialize && pSymFromAddr && pStackWalk64 && pFuncTable && pModBase))
-                  return 0;
-              HANDLE proc = GetCurrentProcess();
-              if(pSymSetOptions)
-                  pSymSetOptions(0x2); /* SYMOPT_UNDNAME */
-              pSymInitialize(proc, NULL, TRUE);
-              CONTEXT ctx = zyn_crash_ctx;
-              STACKFRAME64 frame;
-              memset(&frame, 0, sizeof(frame));
-              frame.AddrPC.Offset    = ctx.Eip;
-              frame.AddrPC.Mode      = AddrModeFlat;
-              frame.AddrFrame.Offset = ctx.Ebp;
-              frame.AddrFrame.Mode   = AddrModeFlat;
-              frame.AddrStack.Offset = ctx.Esp;
-              frame.AddrStack.Mode   = AddrModeFlat;
-              for(int i = 0; i < 30; i++) {
-                  if(!pStackWalk64(0x14c, proc, thr, &frame, &ctx, NULL,
-                                   (void *)pFuncTable, (void *)pModBase, NULL))
-                      break;
-                  if(frame.AddrPC.Offset == 0)
-                      break;
-                  union { SYMBOL_INFO s; char pad[sizeof(SYMBOL_INFO) + 300]; } u;
-                  memset(&u, 0, sizeof(u));
-                  u.s.SizeOfStruct = sizeof(SYMBOL_INFO);
-                  u.s.MaxNameLen   = 299;
-                  DWORD64 disp = 0;
-                  unsigned long pc = (unsigned long)frame.AddrPC.Offset;
-                  if(pSymFromAddr(proc, frame.AddrPC.Offset, &disp, &u.s))
-                      fprintf(stderr, "[CRASH]  #%d %s +0x%lX (0x%08lX)\n",
-                              i, u.s.Name, (unsigned long)disp, pc);
-                  else
-                      fprintf(stderr, "[CRASH]  #%d 0x%08lX (offset 0x%lX)\n", i, pc, pc - zyn_crash_base);
-              }
-              fflush(stderr);
-              return 0;
-          }
-
-          static LONG WINAPI zyn_crash_handler(EXCEPTION_POINTERS *ep)
-          {
-              unsigned long base = (unsigned long)GetModuleHandle(NULL);
-              unsigned long addr = (unsigned long)ep->ExceptionRecord->ExceptionAddress;
-              zyn_crash_base = base;
-              zyn_crash_ctx  = *ep->ContextRecord;
-              fprintf(stderr, "\n[CRASH] exception code 0x%08lX at 0x%08lX (exe base 0x%08lX)\n",
-                      (unsigned long)ep->ExceptionRecord->ExceptionCode, addr, base);
-              fflush(stderr);
-              HANDLE self = NULL;
-              DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                              &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
-              HANDLE t = CreateThread(NULL, 0, zyn_walk_thread, (LPVOID)self, 0, NULL);
-              if(t)
-                  WaitForSingleObject(t, 30000);
-              fflush(stderr);
-              return EXCEPTION_EXECUTE_HANDLER;
-          }
-          /* write everything the program prints (stdout and stderr) into a log file next to the exe,
-             so the text is still there after a crash closes the console window */
-          static void zyn_open_log(const char *name)
-          {
-              char path[MAX_PATH + 32];
-              memset(path, 0, sizeof(path));
-              GetModuleFileNameA(NULL, path, MAX_PATH);
-              char *slash = strrchr(path, '\\');
-              if(slash)
-                  slash[1] = '\0';
-              else
-                  path[0] = '\0';
-              strcat(path, name);
-              if(freopen(path, "w", stdout)) {
-                  setvbuf(stdout, NULL, _IONBF, 0);
-                  _dup2(_fileno(stdout), _fileno(stderr));
-                  setvbuf(stderr, NULL, _IONBF, 0);
-              }
-          }
-          #endif
-          CRASHEOF
-          sed -i 's|^GUI::ui_handle_t gui;$|#include "crashreport.h"\nGUI::ui_handle_t gui;|' src/main.cpp
-          sed -i 's|^    int noui = 0;$|    int noui = 0;\n#ifdef WIN32\n    SetUnhandledExceptionFilter(zyn_crash_handler);\n    zyn_open_log("zyn-log.txt");\n#endif|' src/main.cpp
-          grep -n "crashreport\|zyn_crash_handler" src/main.cpp
-          sed -i '0,/uToB->write("\/freeze_state","");/s|uToB->write("/freeze_state","");|&\n    fprintf(stderr, "[SAVE] asking backend to freeze\\n");|' src/Misc/MiddleWare.cpp
-          sed -i '0,/assert(tries < 10000);/s|assert(tries < 10000);|fprintf(stderr, "[SAVE] wait finished after %d tries (10000 = backend never answered)\\n", tries);\n    assert(tries < 10000);|' src/Misc/MiddleWare.cpp
-          sed -i 's|^\( *\)int res = master->part\[npart\]->saveXML(fname.c_str());|\1fprintf(stderr, "[SAVE] writing file: %s\\n", fname.c_str());\n\1int res = master->part[npart]->saveXML(fname.c_str());\n\1fprintf(stderr, "[SAVE] write finished, result %d\\n", res);|' src/Misc/MiddleWare.cpp
-          grep -n "\[SAVE\]" src/Misc/MiddleWare.cpp
-          sed -i 's|^filename=fl_file_chooser("Save:","({\*.xiz})",NULL,0);$|&\nfprintf(stderr, "[SAVE] UI: chooser returned\\\\n");|' src/UI/MasterUI.fl
-          sed -i 's|^filename=fl_filename_setext(filename,".xiz");$|&\nfprintf(stderr, "[SAVE] UI: file name is %s\\\\n", filename);|' src/UI/MasterUI.fl
-          sed -i 's|^osc->write("/save_xiz", "is", npart, filename);$|fprintf(stderr, "[SAVE] UI: sending save request\\\\n");\n&\nfprintf(stderr, "[SAVE] UI: request sent\\\\n");|' src/UI/MasterUI.fl
-          grep -n "\[SAVE\] UI" src/UI/MasterUI.fl
-          cat > DPF/distrho/src/zyn_vst_editor.h <<'VSTEOF'
-          #ifndef ZYN_VST_EDITOR_H_INCLUDED
-          #define ZYN_VST_EDITOR_H_INCLUDED
-
-          #if DISTRHO_OS_WINDOWS
-
-          #ifndef WIN32_LEAN_AND_MEAN
-          # define WIN32_LEAN_AND_MEAN
-          #endif
-          #include <windows.h>
-          #include <stdio.h>
-          #include <string.h>
-
-          static void zyn_editor_anchor() {}
-
-          static HMODULE zyn_this_module()
-          {
-              HMODULE hm = NULL;
-              GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                 (LPCSTR)&zyn_editor_anchor, &hm);
-              return hm;
-          }
-
-          static LRESULT CALLBACK zyn_panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
-          {
-              switch(m) {
-              case WM_ERASEBKGND: {
-                  RECT r;
-                  GetClientRect(h, &r);
-                  HBRUSH b = CreateSolidBrush(RGB(14, 18, 24));
-                  FillRect((HDC)w, &r, b);
-                  DeleteObject(b);
-                  return 1;
-              }
-              case WM_PAINT: {
-                  PAINTSTRUCT ps;
-                  HDC dc = BeginPaint(h, &ps);
-                  SetBkMode(dc, TRANSPARENT);
-                  SetTextColor(dc, RGB(0, 230, 120));
-                  const char *t1 = "ZynAddSubFX editor";
-                  const char *t2 = "The editor opens in its own window.";
-                  const char *t3 = "Close this panel to close the editor.";
-                  TextOutA(dc, 12, 12, t1, (int)strlen(t1));
-                  TextOutA(dc, 12, 40, t2, (int)strlen(t2));
-                  TextOutA(dc, 12, 64, t3, (int)strlen(t3));
-                  EndPaint(h, &ps);
-                  return 0;
-              }
-              }
-              return DefWindowProcA(h, m, w, l);
-          }
-
-          class ZynExtEditor
-          {
-          public:
-              ZynExtEditor() : fHwnd(NULL), fProc(NULL)
-              {
-                  fRect.top    = 0;
-                  fRect.left   = 0;
-                  fRect.bottom = 525;
-                  fRect.right  = 390;
-              }
-
-              ~ZynExtEditor()
-              {
-                  close();
-              }
-
-              ERect *rect()
-              {
-                  return &fRect;
-              }
-
-              void open(void *parent, int oscPort)
-              {
-                  close();
-
-                  HMODULE mod = zyn_this_module();
-
-                  WNDCLASSA wc;
-                  memset(&wc, 0, sizeof(wc));
-                  wc.lpfnWndProc   = zyn_panel_proc;
-                  wc.hInstance     = (HINSTANCE)mod;
-                  wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
-                  wc.lpszClassName = "ZynRemotePanel";
-                  RegisterClassA(&wc); // fails harmlessly if it already exists
-
-                  fHwnd = CreateWindowExA(0, "ZynRemotePanel", "", WS_CHILD | WS_VISIBLE,
-                                          0, 0, 390, 525, (HWND)parent, NULL, (HINSTANCE)mod, NULL);
-
-                  launch(mod, oscPort);
-              }
-
-              void close()
-              {
-                  if(fProc) {
-                      TerminateProcess(fProc, 0);
-                      WaitForSingleObject(fProc, 1000);
-                      CloseHandle(fProc);
-                      fProc = NULL;
-                  }
-                  if(fHwnd) {
-                      DestroyWindow(fHwnd);
-                      fHwnd = NULL;
-                  }
-              }
-
-          private:
-              HWND   fHwnd;
-              HANDLE fProc;
-              ERect  fRect;
-
-              void launch(HMODULE mod, int oscPort)
-              {
-                  char dir[MAX_PATH + 4];
-                  memset(dir, 0, sizeof(dir));
-                  GetModuleFileNameA(mod, dir, MAX_PATH);
-                  char *slash = strrchr(dir, '\\');
-                  if(slash)
-                      slash[1] = '\0';
-                  else
-                      dir[0] = '\0';
-
-                  char exe[MAX_PATH + 64];
-                  snprintf(exe, sizeof(exe), "%szynaddsubfx-ext-gui.exe", dir);
-
-                  char cmd[2 * MAX_PATH + 160];
-                  snprintf(cmd, sizeof(cmd), "\"%s\" --title \"ZynAddSubFX\" osc.udp://localhost:%d/",
-                           exe, oscPort);
-
-                  STARTUPINFOA si;
-                  memset(&si, 0, sizeof(si));
-                  si.cb = sizeof(si);
-                  PROCESS_INFORMATION pi;
-                  memset(&pi, 0, sizeof(pi));
-
-                  if(CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, NULL, dir[0] ? dir : NULL, &si, &pi)) {
-                      fProc = pi.hProcess;
-                      CloseHandle(pi.hThread);
-                  } else {
-                      MessageBoxA(NULL, "Could not start zynaddsubfx-ext-gui.exe.\nIt must be in the same folder as the plugin file.",
-                                  "ZynAddSubFX", MB_OK);
-                  }
-              }
-          };
-
-          #endif // DISTRHO_OS_WINDOWS
-          #endif // ZYN_VST_EDITOR_H_INCLUDED
-          VSTEOF
           python3 - <<'PYEOF'
-          p = 'DPF/distrho/src/DistrhoPluginVST.cpp'
+          import re
+          p = 'src/server.c'
           s = open(p).read()
-          def rep(old, new):
-              global s
-              assert old in s, 'anchor not found: ' + old[:40]
-              s = s.replace(old, new, 1)
-          rep('\nSTART_NAMESPACE_DISTRHO\n', '\n#include "zyn_vst_editor.h"\n\nSTART_NAMESPACE_DISTRHO\n')
-          rep('#if DISTRHO_PLUGIN_WANT_STATE\n        case effGetChunk:', '''#if DISTRHO_OS_WINDOWS && ! DISTRHO_PLUGIN_HAS_UI
-                  case effEditGetRect:
-                      *(ERect**)ptr = zynEditor.rect();
-                      return 1;
-
-                  case effEditOpen:
-                      zynEditor.open(ptr, int(fPlugin.getParameterValue(kParamOscPort) + 0.5f));
-                      return 1;
-
-                  case effEditClose:
-                      zynEditor.close();
-                      return 1;
+          n = len(re.findall(r'\bbind\s*\(', s))
+          print('liblo server.c: bind() calls found:', n)
+          if n > 0:
+              s = re.sub(r'\bbind\s*\(', 'zyn_bind_loopback(', s)
+              helper = r'''
+          #ifdef _WIN32
+          #include <ws2tcpip.h>
           #endif
-
-          #if DISTRHO_PLUGIN_WANT_STATE
-                  case effGetChunk:''')
-          rep('    // UI stuff\n#if DISTRHO_PLUGIN_HAS_UI\n    UIVst* fVstUI;', '    // UI stuff\n#if DISTRHO_OS_WINDOWS && ! DISTRHO_PLUGIN_HAS_UI\n    ZynExtEditor zynEditor;\n#endif\n#if DISTRHO_PLUGIN_HAS_UI\n    UIVst* fVstUI;')
-          rep('#if DISTRHO_PLUGIN_HAS_UI\n    effect->flags |= effFlagsHasEditor;\n#endif', '#if DISTRHO_PLUGIN_HAS_UI || DISTRHO_OS_WINDOWS\n    effect->flags |= effFlagsHasEditor;\n#endif')
-          open(p, 'w').write(s)
-          print('vst editor patch applied')
-          PYEOF
-          python3 - <<'PYEOF2'
-          # native Windows save dialog (FLTK's own chooser crashes on save here)
-          p = 'src/UI/MasterUI.fl'
-          s = open(p).read()
-          anchor = 'decl {\\#include "WidgetPDial.h"} {public local\n} \n'
-          assert anchor in s, 'WidgetPDial anchor not found'
-          helper = r'''decl {\#include <FL/Fl_File_Chooser.H>} {private local
-          } 
-
-          decl {\#include <FL/Fl_Native_File_Chooser.H>} {private local
-          } 
-
-          decl {char *zyn_file_chooser(const char *message, const char *pattern, const char *fname, int relative)
+          /* ZYNNM XT: bind wildcard sockets to 127.0.0.1 so Windows Firewall does not prompt */
+          static int zyn_bind_loopback(int fd, const struct sockaddr *addr, int len)
           {
-              if(strncmp(message, "Save", 4) && strncmp(message, "Record", 6) && strncmp(message, "Export", 6))
-                  return (fl_file_chooser)(message, pattern, fname, relative);
-
-              static char zyn_chosen[1024];
-              char filter[256];
-              int n = 0;
-              for(const char *p = pattern; *p && n < 240; ) {
-                  if(p[0] == 42 && p[1] == 46) { /* "*." */
-                      if(n)
-                          filter[n++] = 59; /* ; */
-                      while(*p && *p != 44 && *p != 125 && *p != 41 && n < 240) /* comma, closing brace, closing parenthesis */
-                          filter[n++] = *p++;
-                  } else
-                      p++;
+              if(addr && addr->sa_family == AF_INET && len >= (int)sizeof(struct sockaddr_in)) {
+                  struct sockaddr_in a4;
+                  memcpy(&a4, addr, sizeof(a4));
+                  if(a4.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                      a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      return bind(fd, (struct sockaddr *)&a4, len);
+                  }
               }
-              filter[n] = 0;
-
-              char spec[300];
-              snprintf(spec, sizeof(spec), "Files\\t%s", filter);
-
-              Fl_Native_File_Chooser nfc;
-              nfc.title(message);
-              nfc.type(Fl_Native_File_Chooser::BROWSE_SAVE_FILE);
-              nfc.filter(spec);
-              nfc.options(Fl_Native_File_Chooser::SAVEAS_CONFIRM);
-              if(nfc.show() != 0)
-                  return NULL;
-              strncpy(zyn_chosen, nfc.filename(), sizeof(zyn_chosen) - 1);
-              zyn_chosen[sizeof(zyn_chosen) - 1] = 0;
-              return zyn_chosen;
-          }} {private local
-          } 
-
-          decl {\#define fl_file_chooser(m,p,f,r) zyn_file_chooser(m,p,f,r)} {private local
-          } 
-
+              if(addr && addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6)) {
+                  struct sockaddr_in6 a6;
+                  static const unsigned char zero16[16] = {0};
+                  memcpy(&a6, addr, sizeof(a6));
+                  if(memcmp(&a6.sin6_addr, zero16, 16) == 0) {
+                      a6.sin6_addr = in6addr_loopback;
+                      return bind(fd, (struct sockaddr *)&a6, len);
+                  }
+              }
+              return bind(fd, addr, len);
+          }
           '''
-          s = s.replace(anchor, helper + anchor, 1)
-          open(p, 'w').write(s)
+              lines = s.split('\n')
+              last = 0
+              for i, l in enumerate(lines[:250]):
+                  if l.startswith('#include'):
+                      last = i
+              lines.insert(last + 1, helper)
+              open(p, 'w').write('\n'.join(lines))
+              print('liblo server.c patched: bind() now goes through zyn_bind_loopback')
+          PYEOF
+          ./configure --prefix=/mingw32 --enable-static --disable-shared --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
 
-          # editor program: no console spam, log to file, crash report
-          p = 'src/UI/guimain.cpp'
-          s = open(p).read()
-          old = 'fprintf(stdout, "renameLink('
-          assert old in s, 'renameLink print not found'
-          s = s.replace(old, 'if(0) fprintf(stdout, "renameLink(', 1)
-          old = '#ifndef CARLA_VERSION_STRING\nint main(int argc, char *argv[])\n{\n'
-          assert old in s, 'ext-gui main not found'
-          s = s.replace(old, '#include "../crashreport.h"\n' + old + '#ifdef WIN32\n    SetUnhandledExceptionFilter(zyn_crash_handler);\n    zyn_open_log("zyn-gui-log.txt");\n#endif\n', 1)
-          open(p, 'w').write(s)
-          print('ui patches applied')
-          PYEOF2
-          sed -i 's|o->color( FL_CYAN );|o->color( fl_rgb_color(12, 52, 40) );|' src/UI/guimain.cpp
-          sed -i 's|^    Fl::add_handler(kb_shortcut_handler);$|    Fl::background(14, 18, 24);\n    Fl::background2(22, 30, 40);\n    Fl::foreground(215, 240, 230);\n    Fl::set_color(FL_SELECTION_COLOR, 0, 200, 110);\n    Fl::add_handler(kb_shortcut_handler);|' src/UI/guimain.cpp
-          sed -i 's|pdialcolor(10, 14, 20);|pdialcolor(6, 24, 14);|; s|fl_color(20, 90, 160);|fl_color(30, 150, 80);|; s|pdialcolor(25, 35, 48);|pdialcolor(16, 84, 48);|; s|pdialcolor(12, 18, 26);|pdialcolor(22, 110, 64);|; s|pdialcolor(80, 170, 255);|pdialcolor(200, 255, 220);|' src/UI/WidgetPDial.cpp
-          grep -n "fl_rgb_color(12\|Fl::background(14" src/UI/guimain.cpp
-          grep -n "pdialcolor(\|fl_color(30" src/UI/WidgetPDial.cpp | head -8
-          sed -i 's|^        middleware->tick();$|#if defined(WIN32) \&\& !defined(ZEST_GUI)\n        if(!noui) GUI::tickUi(gui);\n#endif\n        middleware->tick();|' src/main.cpp
-          sed -n 715,730p src/main.cpp
-      - name: Configure
+      - name: Fetch & Patch JUCE 6.0.8
         run: |
-          cd zynaddsubfx-3.0.3
-          mkdir build && cd build
-          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          mkdir -p work && cd work
+          curl -fL https://github.com/juce-framework/JUCE/archive/refs/tags/6.0.8.tar.gz -o juce-6.0.8.tar.gz
+          tar xzf juce-6.0.8.tar.gz
+          python3 - <<'PYEOF'
+          for rel in [
+              "JUCE-6.0.8/modules/juce_core/system/juce_StandardHeader.h",
+              "JUCE-6.0.8/modules/juce_gui_basics/windows/juce_ComponentPeer.h",
+          ]:
+              with open(rel, "r", encoding="utf-8") as f:
+                  s = f.read()
+              prefix = "#pragma once\n#include <cstdint>\n#include <utility>\n"
+              if not s.startswith(prefix):
+                  with open(rel, "w", encoding="utf-8") as f:
+                      f.write(prefix + s)
+                  print("Patched", rel)
+          PYEOF
+
+      - name: Unpack the ZYNNM XT JUCE source tarball (engine + effects + JUCE UI sources)
+        run: |
+          set -e
+          T="$(ls zynnm-xt-juce-src*.tar.bz2 | head -n 1)"
+          echo "Using $T"
+          mkdir -p source
+          tar xjf "$T" -C source --strip-components=1
+          ls source source/zynnm-juce/Source
+          test -f source/zynaddsubfx/src/Effects/Satana.cpp
+          test -f source/zynnm-juce/CMakeLists.txt
+
+      - name: Build Headless ZynAddSubFX Core Static Library
+        run: |
+          set -e
+          mkdir -p work/build-zyn-core
+          cd work/build-zyn-core
+          cmake ../../source/zynaddsubfx -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_CXX_FLAGS="-include cstdint" \
-            -DGuiModule=fltk -DPaEnable=ON \
-            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF
-      - name: Build standalone exe
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDISABLE_GUI=ON \
+            -DGuiModule=off \
+            -DNoUi=ON \
+            -DBuildForCore2=OFF \
+            -DCompileTests=OFF \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint"
+          ninja zynaddsubfx_core rtosc rtosc-cpp
+          echo "=== Built static libraries ==="
+          find . -name "libzynaddsubfx_core.a" -o -name "librtosc*.a"
+
+      - name: Build 32-bit ZYNNM XT JUCE 6.0.8 (Standalone & VST3 - no VST2)
         run: |
-          cd zynaddsubfx-3.0.3/build
+          set -e
+          mkdir -p work/build-zynnm-juce
+          cmake -S source/zynnm-juce -B work/build-zynnm-juce -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DJUCE_DIR="$(cygpath -m "$(pwd)/work/JUCE-6.0.8")" \
+            -DZYN_BUILD_DIR="$(cygpath -m "$(pwd)/work/build-zyn-core")" \
+            -DDEPS_PREFIX="$(cygpath -m /mingw32)" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint -include utility -Wno-deprecated-declarations" \
+            -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_MODULE_LINKER_FLAGS="${STATIC_LDFLAGS}"
           set +e
-          ninja -k 0 zynaddsubfx > ../../build.log 2>&1
-          STATUS=$?
-          echo "================ ERROR SUMMARY (scroll here) ================"
-          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../build.log | head -40
-          echo "================ LAST 15 LINES ================"
-          tail -n 15 ../../build.log
-          echo "ninja exit code: $STATUS"
-          exit $STATUS
-      - name: Build VST (optional)
-        continue-on-error: true
+          cmake --build work/build-zynnm-juce -j4 -- -k 0 > build-juce.log 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "================ REAL ERRORS (summary) ================"
+            grep -n -E "error:|undefined reference|cannot find|No such file|FAILED:|fatal" build-juce.log | grep -v -i "warning" | head -n 40 || true
+            echo "================ last 40 lines of the log ================"
+            tail -n 40 build-juce.log
+            exit "$RC"
+          fi
+
+      - name: Collect files & Verify 32-bit PE32 (Intel 80386)
         run: |
-          cd zynaddsubfx-3.0.3/build
-          set +e
-          ninja -k 0 ZynAddSubFX_vst zynaddsubfx-ext-gui > ../../build-vst.log 2>&1
-          STATUS=$?
-          echo "================ VST ERROR SUMMARY ================"
-          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../build-vst.log | head -40
-          echo "================ LAST 15 LINES ================"
-          tail -n 15 ../../build-vst.log
-          echo "ninja exit code: $STATUS"
-          exit $STATUS
-      - name: Collect files
-        run: |
-          mkdir -p out
-          # copy every non-system DLL a file needs (and what those DLLs need)
+          set -e
+          mkdir -p out out/vst out/vst3 debug
           copydeps() {
             local file="$1" dest="$2"
             for dll in $(objdump -p "$file" | grep "DLL Name" | awk '{print $3}'); do
@@ -503,27 +216,161 @@ jobs:
               fi
             done
           }
-          EXE=$(find zynaddsubfx-3.0.3/build -name zynaddsubfx.exe | head -n 1)
-          cp "$EXE" out/
-          copydeps out/zynaddsubfx.exe out
-          VST=$(find zynaddsubfx-3.0.3/build -name ZynAddSubFX.dll | head -n 1)
-          if [ -n "$VST" ]; then
-            mkdir -p out/vst
-            cp "$VST" out/vst/
-            copydeps out/vst/ZynAddSubFX.dll out/vst
+
+          EXE=$(find work/build-zynnm-juce -name "ZYNNM XT.exe" | head -n 1)
+          [ -n "$EXE" ]
+          cp "$EXE" "out/ZYNNM XT.exe"
+          copydeps "out/ZYNNM XT.exe" out
+
+          VST3=$(find work/build-zynnm-juce -name "ZYNNM XT.vst3" | head -n 1)
+          if [ -n "$VST3" ]; then
+            cp -r "$VST3" out/vst3/
+            VST3BIN=$(find "out/vst3/ZYNNM XT.vst3" -name "*.vst3" -type f | head -n 1)
+            [ -n "$VST3BIN" ] && copydeps "$VST3BIN" "$(dirname "$VST3BIN")"
           fi
-          GUIEXE=$(find zynaddsubfx-3.0.3/build -name zynaddsubfx-ext-gui.exe | head -n 1)
-          if [ -n "$VST" ] && [ -n "$GUIEXE" ]; then
-            cp "$GUIEXE" out/vst/
-            copydeps out/vst/zynaddsubfx-ext-gui.exe out/vst
+
+          VST2=$(find work/build-zynnm-juce -path "*/VST/*" -name "*.dll" | head -n 1)
+          if [ -n "$VST2" ]; then
+            cp "$VST2" "out/vst/ZYNNM XT.dll"
+            copydeps "out/vst/ZYNNM XT.dll" out/vst
           fi
-          cp -r zynaddsubfx-3.0.3/instruments out/ || true
-          cp -r zynaddsubfx-3.0.3/pixmaps out/ || true
-          echo "===== FILES IN ZIP ====="
-          ls -R out | head -n 60
-          cd out && zip -r ../zynaddsubfx-win32.zip .
+
+          mkdir -p out/Wavetables out/Waveforms
+          mkdir -p out/vst/Wavetables out/vst/Waveforms
+          cp -r source/zynaddsubfx/instruments out/ || true
+          cp -r source/zynaddsubfx/pixmaps out/ || true
+
+          echo "=== Verifying 32-bit PE32 (Intel 80386) ==="
+          for f in "out/ZYNNM XT.exe" "out/vst/ZYNNM XT.dll"; do
+            [ -f "$f" ] || continue
+            file "$f"
+            objdump -f "$f" | grep -E "file format|architecture"
+          done
+
+          cp "out/ZYNNM XT.exe" debug/ 2>/dev/null || true
+          cp "out/vst/ZYNNM XT.dll" debug/ 2>/dev/null || true
+          strip --strip-debug "out/ZYNNM XT.exe" 2>/dev/null || true
+          strip --strip-debug "out/vst/ZYNNM XT.dll" 2>/dev/null || true
+          (cd debug && zip -r ../zyn-debug-symbols.zip .) || true
+
+          echo "ZYNNM XT JUCE 6.0.8 win32 (Core 2 Duo E7200, SSE4.1, Win7 32-bit)" > out/BUILD-INFO.txt
+          (cd out && zip -r ../ZYNNM-XT-win32.zip .)
+
+      - name: Write installer script
+        run: |
+          mkdir -p installer
+          cat > installer/zynnm-xt.iss <<'ISSEOF'
+          #ifndef SrcDir
+            #define SrcDir "out"
+          #endif
+
+          [Setup]
+          AppId={{7B3F5C0E-2D41-4C6A-9E57-5A1C2B8D4E10}
+          AppName=ZYNNM XT
+          AppVersion=1.0 beta (JUCE 6.0.8)
+          AppPublisher=ZYNNM XT
+          DefaultDirName={autopf}\ZYNNM XT
+          DefaultGroupName=ZYNNM XT
+          DisableProgramGroupPage=yes
+          OutputBaseFilename=ZYNNM-XT-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          WizardStyle=modern
+          UninstallDisplayName=ZYNNM XT
+          #if FileExists(SrcDir + "\LICENSE-GPL.txt")
+          LicenseFile={#SrcDir}\LICENSE-GPL.txt
+          #endif
+
+          [Types]
+          Name: "full"; Description: "Full installation"
+          Name: "custom"; Description: "Custom installation"; Flags: iscustom
+
+          [Components]
+          Name: "app"; Description: "ZYNNM XT standalone program"; Types: full custom; Flags: fixed
+          Name: "vst"; Description: "VST2 plugin (.dll for FL Studio, LMMS)"; Types: full custom
+          Name: "vst3"; Description: "VST3 plugin (.vst3)"; Types: full custom
+          Name: "presets"; Description: "Instrument presets"; Types: full custom
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+          [Files]
+          Source: "{#SrcDir}\ZYNNM XT.exe"; DestDir: "{app}"; Components: app; Flags: ignoreversion
+          Source: "{#SrcDir}\*.dll"; DestDir: "{app}"; Components: app; Flags: ignoreversion skipifsourcedoesntexist
+          Source: "{#SrcDir}\LICENSE-GPL.txt"; DestDir: "{app}"; Components: app; Flags: ignoreversion skipifsourcedoesntexist
+          Source: "{#SrcDir}\BUILD-INFO.txt"; DestDir: "{app}"; Components: app; Flags: ignoreversion skipifsourcedoesntexist
+          Source: "{#SrcDir}\Wavetables\*"; DestDir: "{app}\Wavetables"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+          Source: "{#SrcDir}\Waveforms\*"; DestDir: "{app}\Waveforms"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+          Source: "{#SrcDir}\pixmaps\*"; DestDir: "{app}\pixmaps"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+          Source: "{#SrcDir}\instruments\*"; DestDir: "{app}\instruments"; Components: presets; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+          Source: "{#SrcDir}\vst\*"; DestDir: "{code:VstDir}"; Components: vst; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+          Source: "{#SrcDir}\vst3\*"; DestDir: "{commoncf32}\VST3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+
+          [Icons]
+          Name: "{group}\ZYNNM XT"; Filename: "{app}\ZYNNM XT.exe"; Components: app
+          Name: "{group}\Uninstall ZYNNM XT"; Filename: "{uninstallexe}"
+          Name: "{autodesktop}\ZYNNM XT"; Filename: "{app}\ZYNNM XT.exe"; Tasks: desktopicon; Components: app
+
+          [Run]
+          Filename: "{app}\ZYNNM XT.exe"; Description: "Start ZYNNM XT"; Flags: nowait postinstall skipifsilent; Components: app
+
+          [Code]
+          var
+            VstPage: TInputDirWizardPage;
+
+          procedure InitializeWizard;
+          begin
+            VstPage := CreateInputDirPage(wpSelectComponents,
+              'VST2 plugin folder',
+              'Where should the VST2 plugin be installed?',
+              'Add this folder to the VST search paths of your host (FL Studio, LMMS, ...).',
+              False, '');
+            VstPage.Add('');
+            VstPage.Values[0] := ExpandConstant('{autopf}\ZYNNM XT\VST');
+          end;
+
+          function ShouldSkipPage(PageID: Integer): Boolean;
+          begin
+            Result := False;
+            if PageID = VstPage.ID then
+              Result := not WizardIsComponentSelected('vst');
+          end;
+
+          function VstDir(Param: String): String;
+          begin
+            Result := VstPage.Values[0];
+          end;
+          ISSEOF
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          choco install innosetup --version=6.2.2 -y --no-progress
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { Write-Host 'Inno Setup was not found'; exit 1 }
+          Copy-Item source\zynaddsubfx\COPYING out\LICENSE-GPL.txt -ErrorAction SilentlyContinue
+          $ws = (Get-Location).Path
+          & $iscc "/DSrcDir=$ws\out" "/O$ws" "$ws\installer\zynnm-xt.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "$ws\ZYNNM-XT-Setup.exe"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynaddsubfx-win32
-          path: zynaddsubfx-win32.zip
+          name: ZYNNM-XT-win32
+          path: ZYNNM-XT-win32.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ZYNNM-XT-Setup
+          path: ZYNNM-XT-Setup.exe
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zyn-debug-symbols
+          path: zyn-debug-symbols.zip
+          if-no-files-found: ignore
